@@ -2,6 +2,7 @@
 import argparse
 import json
 import logging
+import multiprocessing as mp
 import os
 import time
 from datetime import datetime, timedelta, timezone
@@ -85,7 +86,8 @@ def deliver(send, *args):
     for attempt in range(3):
         try:
             send(*args)
-            logging.info("通知已受理")
+            if send is bark:
+                logging.info("通知已受理")
             return True
         except Exception as exc:
             logging.warning("推送失败 %s", type(exc).__name__)
@@ -114,7 +116,7 @@ class Monitor:
                 del self.pending[key]
 
 
-def run(read, send, interval, cycles=None):
+def run(read, send, interval, cycles=None, heartbeat=None):
     monitor = Monitor()
     day = datetime.now(CN).date()
     count = 0
@@ -123,6 +125,8 @@ def run(read, send, interval, cycles=None):
             raise SystemExit("跨日停止，请确认当日委托页后重新启动")
         try:
             rows = read()
+            if heartbeat is not None:
+                heartbeat.value = time.monotonic()
             logging.info("快照 %d", len(rows))
             monitor.tick(rows, send)
         except Exception as exc:
@@ -132,17 +136,69 @@ def run(read, send, interval, cycles=None):
             time.sleep(interval)
 
 
+def dry_send(title, body):
+    logging.info("试读检测到新增委托，未联网")
+
+
+def worker(pid, grid, interval, heartbeat):
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    run(lambda: snapshot(pid, grid), bark, interval, heartbeat=heartbeat)
+
+
+def health(alive, last, now, interval):
+    if not alive:
+        return "进程已退出"
+    if not last or now - last >= max(300, interval * 2):
+        return "长时间未成功读取委托表"
+    return "正常"
+
+
+def guard(pid, grid, interval):
+    day = datetime.now(CN).date()
+    heartbeat = mp.Value("d", 0, lock=False)
+    child = None
+    restarted = False
+    alerted = None
+    try:
+        while datetime.now(CN).date() == day:
+            if child is None:
+                heartbeat.value = 0
+                child = mp.Process(target=worker, args=(pid, grid, interval, heartbeat))
+                child.start()
+                logging.info("监控子进程启动 PID=%d", child.pid)
+            time.sleep(300)
+            if datetime.now(CN).date() != day:
+                break
+            status = health(child.is_alive(), heartbeat.value, time.monotonic(), interval)
+            logging.info("守护检查 %s", status)
+            if not child.is_alive() and not restarted:
+                child.join()
+                child = None
+                restarted = True
+                logging.warning("将重启一次并重新建立基线，停机期间可能漏报")
+                continue
+            if status == "正常":
+                alerted = None
+            elif status != alerted:
+                if deliver(bark, "【委托监控异常】", status + "，请检查服务器和当日委托页面"):
+                    alerted = status
+    finally:
+        if child is not None and child.is_alive():
+            child.terminate()
+            child.join(timeout=5)
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     p = argparse.ArgumentParser()
-    p.add_argument("mode", choices=["inspect", "check", "demo", "test-bark", "watch"])
+    p.add_argument("mode", choices=["inspect", "check", "demo", "test-bark", "watch", "dry-run", "guard"])
     p.add_argument("--pid", type=int)
     p.add_argument("--grid")
     p.add_argument("--interval", type=int, default=30)
     a = p.parse_args()
     if a.interval < 1:
         p.error("间隔须为正整数")
-    if a.mode in ("watch", "test-bark") and not os.getenv("BARK_DEVICE_KEY"):
+    if a.mode in ("watch", "test-bark", "guard") and not os.getenv("BARK_DEVICE_KEY"):
         p.error("请在本机设置 BARK_DEVICE_KEY")
     if a.mode == "demo":
         data = iter([[], [SAMPLE], [SAMPLE], [SAMPLE, dict(SAMPLE, 委托编号="T02", 买卖方向="卖出")]])
@@ -157,5 +213,8 @@ if __name__ == "__main__":
         p.error("需要 --grid")
     elif a.mode == "check":
         print("可解析行数", len(snapshot(a.pid, a.grid)))
+    elif a.mode == "guard":
+        guard(a.pid, a.grid, a.interval)
     else:
-        run(lambda: snapshot(a.pid, a.grid), bark, a.interval)
+        send = dry_send if a.mode == "dry-run" else bark
+        run(lambda: snapshot(a.pid, a.grid), send, a.interval)
