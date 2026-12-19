@@ -53,3 +53,31 @@ class Tests(unittest.TestCase):
         m.run(read, send, 30, 4)
         send.assert_not_called()
         self.assertEqual(read.call_count, 4)
+
+    def test_health(self):
+        self.assertEqual(m.health(True, 99, 100, 30), "正常")
+        self.assertIn("退出", m.health(False, 99, 100, 30))
+        self.assertIn("未成功", m.health(True, 1, 302, 30))
+
+    @patch("monitor.request.urlopen")
+    @patch("monitor.time.sleep")
+    def test_dry_run(self, sleep, post):
+        heartbeat = Mock(value=0)
+        read = Mock(side_effect=[[], [m.SAMPLE], RuntimeError])
+        with self.assertLogs(level="INFO") as logs:
+            m.run(read, m.dry_send, 30, 3, heartbeat)
+        self.assertTrue(any("试读检测" in x for x in logs.output))
+        self.assertGreater(heartbeat.value, 0)
+        post.assert_not_called()
+
+    @patch("monitor.bark")
+    @patch("monitor.mp.Process")
+    @patch("monitor.time.sleep", side_effect=[None, None, None, KeyboardInterrupt])
+    def test_guard_restart_once(self, sleep, process, notify):
+        process.return_value.is_alive.return_value = False
+        process.return_value.pid = 123
+        with self.assertRaises(KeyboardInterrupt):
+            m.guard(123, "grid", 30)
+        self.assertEqual(process.call_count, 2)
+        notify.assert_called_once()
+        sleep.assert_called_with(300)
